@@ -13,6 +13,11 @@ interface ServerInstance {
   proc?: child_process.ChildProcess;
   ready: Promise<number>; // resolves to the listen port
   indexTemp?: string; // ephemeral index dir, removed when the server stops
+  stopped?: boolean; // set when stopped before the process was spawned
+  // Callbacks of every viewer sharing this server, so a viewer that joins a
+  // start in progress still sees its progress and log lines.
+  onProgress: Set<(message: string) => void>;
+  onLog: Set<(line: string) => void>;
 }
 
 function freePort(): Promise<number> {
@@ -153,32 +158,43 @@ function waitReady(
   });
 }
 
-// Cached per binary path: `<binary> --help` is spawned once and its output
-// scanned for the flag, so an unsupported flag is never passed to a server that
-// would reject it. Resolves false if --help cannot be run or does not respond.
-const flagSupport = new Map<string, Promise<boolean>>();
+// Cached per binary path: `<binary> --help` is spawned once, so an unsupported
+// flag is never passed to a server that would reject it. Resolves "" if --help
+// cannot be run or does not respond.
+const helpText = new Map<string, Promise<string>>();
 
-function serverSupportsFlag(binary: string, flag: string): Promise<boolean> {
-  let probe = flagSupport.get(binary);
+function serverHelp(binary: string): Promise<string> {
+  let probe = helpText.get(binary);
   if (probe) return probe;
-  probe = new Promise<boolean>((resolve) => {
+  probe = new Promise<string>((resolve) => {
     let out = "";
     let settled = false;
-    const done = (v: boolean) => {
+    const done = (v: string) => {
       if (settled) return;
       settled = true;
       resolve(v);
     };
     const proc = child_process.spawn(binary, ["--help"], { stdio: ["ignore", "pipe", "pipe"] });
-    const timer = setTimeout(() => (proc.kill(), done(out.includes(flag))), 5000);
+    // A probe that timed out is used for this start but not cached.
+    const timer = setTimeout(() => (proc.kill(), helpText.delete(binary), done(out)), 5000);
     const grab = (d: Buffer) => (out += d.toString());
     proc.stdout?.on("data", grab);
     proc.stderr?.on("data", grab);
-    proc.once("error", () => (clearTimeout(timer), done(false)));
-    proc.once("close", () => (clearTimeout(timer), done(out.includes(flag))));
+    proc.once("error", () => (clearTimeout(timer), done("")));
+    proc.once("close", (code) => (clearTimeout(timer), done(code === 0 ? out : "")));
   });
-  flagSupport.set(binary, probe);
+  helpText.set(binary, probe);
+  // A failed probe is not cached, so a binary fixed in place is probed again.
+  void probe.then((h) => {
+    if (!h) helpText.delete(binary);
+  });
   return probe;
+}
+
+// Servers before llnl-asr/dftracer-utils ff8d107c take the folder as
+// `-d/--directory`; newer ones take it as a positional argument and reject -d.
+export function traceDirArgs(help: string, traceDir: string): string[] {
+  return help.includes("--directory") ? ["-d", traceDir] : [traceDir];
 }
 
 export class ServerManager {
@@ -191,8 +207,11 @@ export class ServerManager {
     onLog?: (line: string) => void,
   ): Promise<number> {
     let inst = this.servers.get(traceDir);
-    if (inst && inst.proc && inst.proc.exitCode === null) {
+    // A server still starting has no process yet; share it rather than start a second one.
+    if (inst && (!inst.proc || inst.proc.exitCode === null)) {
       inst.refs += 1;
+      if (onProgress) inst.onProgress.add(onProgress);
+      if (onLog) inst.onLog.add(onLog);
       return inst.ready;
     }
     inst = this.start(traceDir, binary, onProgress, onLog);
@@ -208,7 +227,12 @@ export class ServerManager {
   ): ServerInstance {
     const cfg = vscode.workspace.getConfiguration("dftracer.viewer");
     const userIndexDir = cfg.get<string>("indexDir", "").trim();
-    const inst: ServerInstance = { refs: 1, ready: Promise.resolve(0) };
+    const inst: ServerInstance = {
+      refs: 1,
+      ready: Promise.resolve(0),
+      onProgress: new Set(onProgress ? [onProgress] : []),
+      onLog: new Set(onLog ? [onLog] : []),
+    };
     // Ephemeral index removed on stop, so trace folders aren't littered.
     if (!userIndexDir) {
       inst.indexTemp = fs.mkdtempSync(path.join(os.tmpdir(), "dftracer-index-"));
@@ -219,16 +243,17 @@ export class ServerManager {
       const extraArgs = cfg.get<string[]>("extraArgs", []) ?? [];
       const logLevel = cfg.get<string>("serverLogLevel", "default");
 
-      const args = ["-d", traceDir, "-p", String(port), "--index-dir", indexDir];
+      const help = await serverHelp(binary);
+      const args = [...traceDirArgs(help, traceDir), "-p", String(port), "--index-dir", indexDir];
       if (logLevel && logLevel !== "default") args.push("--log-level", logLevel);
       const timeout = String(cfg.get<number | string>("serverAutoShutdown", "12h")).trim();
       // Uptime cap so a server orphaned by an abrupt VS Code exit doesn't linger
       // and hog cluster resources. Skipped for older servers without the flag,
       // which would reject it and fail to start.
-      if (timeout && timeout !== "0" && (await serverSupportsFlag(binary, "--timeout")))
-        args.push("--timeout", timeout);
+      if (timeout && timeout !== "0" && help.includes("--timeout")) args.push("--timeout", timeout);
       args.push(...extraArgs);
 
+      if (inst.stopped) throw new Error("server start cancelled");
       log.info(`Starting dftracer_server on :${port} (${binary})`);
       log.debug(`args: ${args.join(" ")}`);
       const proc = child_process.spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -241,7 +266,7 @@ export class ServerManager {
           if (!line.trim()) continue;
           stderr.lastActivity = Date.now(); // reset the idle watchdog on progress
           log.info(`[server] ${line}`);
-          onLog?.(line);
+          for (const f of inst.onLog) f(line);
         }
       };
       proc.stdout?.on("data", forward);
@@ -251,23 +276,34 @@ export class ServerManager {
       );
 
       const idleMs = Math.round(cfg.get<number>("serverStartTimeoutSec", 120) * 1000);
-      await waitReady(port, proc, stderr, { idleMs, onProgress });
+      const progress = (m: string) => {
+        for (const f of inst.onProgress) f(m);
+      };
+      await waitReady(port, proc, stderr, { idleMs, onProgress: progress });
       log.info(`dftracer_server ready on :${port}`);
       return port;
     })();
     // Don't let an unobserved rejection crash the extension host.
     inst.ready.catch(() => {
-      this.servers.delete(traceDir);
+      if (this.servers.get(traceDir) === inst) this.servers.delete(traceDir);
     });
     return inst;
   }
 
   // Release one reference; the server is stopped when the last viewer closes.
-  release(traceDir: string): void {
+  // Pass the callbacks given to acquire() so the server stops calling them.
+  release(
+    traceDir: string,
+    onProgress?: (message: string) => void,
+    onLog?: (line: string) => void,
+  ): void {
     const inst = this.servers.get(traceDir);
     if (!inst) return;
+    if (onProgress) inst.onProgress.delete(onProgress);
+    if (onLog) inst.onLog.delete(onLog);
     inst.refs -= 1;
     if (inst.refs <= 0) {
+      inst.stopped = true;
       inst.proc?.kill();
       removeIndexTemp(inst);
       this.servers.delete(traceDir);
@@ -280,6 +316,7 @@ export class ServerManager {
   stop(traceDir: string): void {
     const inst = this.servers.get(traceDir);
     if (!inst) return;
+    inst.stopped = true;
     inst.proc?.kill();
     removeIndexTemp(inst);
     this.servers.delete(traceDir);
@@ -287,6 +324,7 @@ export class ServerManager {
 
   disposeAll(): void {
     for (const inst of this.servers.values()) {
+      inst.stopped = true;
       inst.proc?.kill();
       removeIndexTemp(inst);
     }
