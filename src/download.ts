@@ -3,6 +3,7 @@ import * as https from "https";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { pipeline } from "stream";
 import * as crypto from "crypto";
 import * as child_process from "child_process";
 import { log } from "./log";
@@ -123,9 +124,17 @@ function httpGetJson(url: string): Promise<unknown> {
   });
 }
 
+// A stalled connection fails after this long with no data, so a download that
+// others wait on cannot hang for ever.
+const DOWNLOAD_IDLE_MS = 60_000;
+
+// Downloads in flight, by binary path, so two viewers that start at once (or a
+// reopen after Cancel) share one download instead of writing one archive twice.
+const downloads = new Map<string, Promise<string>>();
+
 function download(url: string, dest: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    https
+    const req = https
       .get(url, { headers: { "User-Agent": USER_AGENT } }, (res) => {
         if (
           res.statusCode &&
@@ -142,12 +151,11 @@ function download(url: string, dest: string): Promise<void> {
           reject(new Error(`Download ${res.statusCode} for ${url}`));
           return;
         }
-        const out = fs.createWriteStream(dest);
-        res.pipe(out);
-        out.on("finish", () => out.close(() => resolve()));
-        out.on("error", reject);
+        // pipeline() fails when the response ends early, which pipe() does not.
+        pipeline(res, fs.createWriteStream(dest), (err) => (err ? reject(err) : resolve()));
       })
       .on("error", reject);
+    req.setTimeout(DOWNLOAD_IDLE_MS, () => req.destroy(new Error(`Download stalled for ${url}`)));
   });
 }
 
@@ -216,6 +224,7 @@ export function hasCachedServer(context: vscode.ExtensionContext): boolean {
 }
 
 const RETIRED_PREFIX = "servers-retired-";
+const STAGING_PREFIX = ".staging-";
 
 // A delete can fail while a server still runs from the folder (ETXTBSY, or
 // ENOTEMPTY with a .nfs file on NFS). Leave it for the next sweep.
@@ -261,6 +270,9 @@ export function clearServerCache(context: vscode.ExtensionContext): void {
   if (fs.existsSync(servers)) {
     fs.renameSync(servers, path.join(storage, `${RETIRED_PREFIX}${Date.now()}`));
   }
+  // Downloads in flight finish into the new cache, but the next call should
+  // fetch afresh rather than wait on one started before the update.
+  downloads.clear();
   sweepRetiredServers(context);
 }
 
@@ -274,7 +286,22 @@ export function sweepRetiredServers(context: vscode.ExtensionContext): void {
     return;
   }
   for (const name of entries) {
-    if (name.startsWith(RETIRED_PREFIX)) removeQuietly(path.join(storage, name));
+    const target = path.join(storage, name);
+    if (name.startsWith(RETIRED_PREFIX)) removeQuietly(target);
+    // Left by a download that died. Another window may still be downloading,
+    // so only old ones go.
+    else if (name.startsWith(STAGING_PREFIX) && olderThan(target, STAGING_MAX_AGE_MS))
+      removeQuietly(target);
+  }
+}
+
+const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function olderThan(target: string, ms: number): boolean {
+  try {
+    return Date.now() - fs.statSync(target).mtimeMs > ms;
+  } catch {
+    return false;
   }
 }
 
@@ -314,34 +341,75 @@ export async function resolveServerBinary(
     log.info(`Using cached server ${asset.name} (${release.tag})`);
     return binary;
   }
-
-  await fs.promises.mkdir(cacheDir, { recursive: true });
-  const tarball = path.join(cacheDir, asset.name);
-
-  step(`Downloading ${asset.name} (${release.tag})...`);
-  await download(asset.url, tarball);
-
-  const sums = release.assets.find((a) => a.name === "SHA256SUMS");
-  if (sums) {
-    step("Verifying checksum...");
-    const text = await fetchText(sums.url);
-    const want = text
-      .split("\n")
-      .map((l) => l.trim().split(/\s+/))
-      .find((p) => p[1] === asset.name)?.[0];
-    const got = await sha256(tarball);
-    if (want && want.toLowerCase() !== got.toLowerCase()) {
-      await fs.promises.rm(tarball, { force: true });
-      throw new Error(`Checksum mismatch for ${asset.name}.`);
-    }
+  const pending = downloads.get(binary);
+  if (pending) {
+    step(`Waiting for the download of ${asset.name}...`);
+    return pending;
   }
+  const storage = context.globalStorageUri.fsPath;
+  const job: Promise<string> = fetchServer(storage, release, asset, cacheDir, binary, step).finally(
+    () => {
+      if (downloads.get(binary) === job) downloads.delete(binary);
+    },
+  );
+  downloads.set(binary, job);
+  return job;
+}
 
-  step("Extracting server...");
-  await extractTarGz(tarball, cacheDir);
-  await fs.promises.rm(tarball, { force: true });
-  if (!fs.existsSync(binary))
-    throw new Error(`Extracted archive has no dftracer_server (${asset.name}).`);
-  await fs.promises.chmod(binary, 0o755);
-  log.info(`Server ready: ${binary}`);
-  return binary;
+// Downloads and unpacks into a folder of its own, then renames it into the
+// cache in one step. So two downloads never write the same file, and the
+// binary appears in the cache only when it is complete.
+async function fetchServer(
+  storage: string,
+  release: Awaited<ReturnType<typeof resolveRelease>>,
+  asset: { name: string; url: string },
+  cacheDir: string,
+  binary: string,
+  step: (m: string) => void,
+): Promise<string> {
+  await fs.promises.mkdir(storage, { recursive: true });
+  // Beside servers/, which pruneOtherReleases() clears of unknown folders.
+  const staging = await fs.promises.mkdtemp(path.join(storage, STAGING_PREFIX));
+  try {
+    const tarball = path.join(staging, asset.name);
+    step(`Downloading ${asset.name} (${release.tag})...`);
+    await download(asset.url, tarball);
+
+    const sums = release.assets.find((a) => a.name === "SHA256SUMS");
+    if (sums) {
+      step("Verifying checksum...");
+      const text = await fetchText(sums.url);
+      const want = text
+        .split("\n")
+        .map((l) => l.trim().split(/\s+/))
+        .find((p) => p[1] === asset.name)?.[0];
+      const got = await sha256(tarball);
+      if (want && want.toLowerCase() !== got.toLowerCase())
+        throw new Error(`Checksum mismatch for ${asset.name}.`);
+    }
+
+    step("Extracting server...");
+    const unpacked = path.join(staging, "out");
+    await fs.promises.mkdir(unpacked);
+    await extractTarGz(tarball, unpacked);
+    const staged = path.join(unpacked, "bin", "dftracer_server");
+    if (!fs.existsSync(staged))
+      throw new Error(`Extracted archive has no dftracer_server (${asset.name}).`);
+    await fs.promises.chmod(staged, 0o755);
+
+    await fs.promises.mkdir(path.dirname(cacheDir), { recursive: true });
+    try {
+      await fs.promises.rename(unpacked, cacheDir);
+    } catch {
+      // Another download of the same asset finished first: use its copy.
+      if (!fs.existsSync(binary)) {
+        removeQuietly(cacheDir);
+        await fs.promises.rename(unpacked, cacheDir);
+      }
+    }
+    log.info(`Server ready: ${binary}`);
+    return binary;
+  } finally {
+    removeQuietly(staging);
+  }
 }

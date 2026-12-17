@@ -64,15 +64,15 @@ suite("server startup", function () {
     }
   });
 
-  test("a stop before the process starts leaves no server running", async () => {
+  test("a release before the process starts leaves no server running", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dft-cancel-"));
     const mgr = new ServerManager();
     try {
       const ready = mgr.acquire(dir, STUB);
-      mgr.stop(dir);
+      mgr.release(dir);
       await assert.rejects(ready, /cancelled/);
       const ps = child_process.execFileSync("ps", ["-eo", "args="], { encoding: "utf8" });
-      assert.ok(!ps.includes(dir), "a server was spawned after stop()");
+      assert.ok(!ps.includes(dir), "a server was spawned after release()");
     } finally {
       mgr.disposeAll();
       fs.rmSync(dir, { recursive: true, force: true });

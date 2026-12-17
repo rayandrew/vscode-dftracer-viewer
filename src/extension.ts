@@ -328,6 +328,11 @@ class Viewer {
   // to cancel that startup.
   private loadingDir?: string;
   private cancelled = false;
+  // Ends the wait on a server that is still starting, for Cancel and close.
+  private abortLoad?: () => void;
+  // Counts loads in this tab, so a load replaced by a newer one stops
+  // touching the tab's state.
+  private loadSeq = 0;
   private idle = new IdleTimer(
     () =>
       vscode.workspace.getConfiguration("dftracer.viewer").get<number>("serverIdleTimeoutMin", 60) *
@@ -346,6 +351,7 @@ class Viewer {
       if (activeViewer === this) activeViewer = undefined;
       windowState.dispose();
       this.release();
+      this.abortLoad?.();
     });
     panel.onDidChangeViewState((e) => {
       if (e.webviewPanel.active) activeViewer = this;
@@ -389,12 +395,20 @@ class Viewer {
 
   private async openViewer(traceDir: string, file?: string): Promise<void> {
     this.panel.title = `DFTracer: ${path.basename(file ?? traceDir)}`;
-    // Release before acquiring: reopening the same trace would otherwise
-    // release the server we just started and connect to a dead port.
+    // End a load still running in this tab, and release before acquiring:
+    // reopening the same trace would otherwise release the server we just
+    // started and connect to a dead port.
+    this.abortLoad?.();
     this.release();
+    const load = ++this.loadSeq;
+    const stale = () => load !== this.loadSeq;
     // Live progress in the panel itself, not just the corner notification.
     this.loadingDir = traceDir;
     this.cancelled = false;
+    const aborted = new Promise<never>((_, reject) => {
+      this.abortLoad = () => reject(new Error("cancelled"));
+    });
+    aborted.catch(() => undefined);
     this.panel.webview.html = loadingScreenHtml(file);
     try {
       const port = await vscode.window.withProgress(
@@ -405,40 +419,60 @@ class Viewer {
         },
         async (progress) => {
           // A closed panel throws on postMessage, and a killed server can still
-          // flush output after that.
+          // flush output after that. A replaced load must not write over the
+          // newer load's screen.
           const report = (message: string) => {
             progress.report({ message });
-            if (!this.disposed) void this.panel.webview.postMessage({ type: "status", message });
+            if (!this.disposed && !stale())
+              void this.panel.webview.postMessage({ type: "status", message });
           };
           const onLog = (line: string) => {
-            if (!this.disposed) void this.panel.webview.postMessage({ type: "log", line });
+            if (!this.disposed && !stale())
+              void this.panel.webview.postMessage({ type: "log", line });
           };
-          const binary = await resolveServerBinary(this.context, report);
-          if (this.disposed) throw new Error("cancelled");
+          const binary = await Promise.race([resolveServerBinary(this.context, report), aborted]);
+          // The binary can resolve just before a newer load aborts this one.
+          if (stale() || this.disposed || this.cancelled) throw new Error("cancelled");
           report("Starting dftracer_server…");
           this.serverCallbacks = [report, onLog];
-          const p = await manager.acquire(traceDir, binary, report, onLog);
-          this.traceDir = traceDir; // we now hold this server's reference
-          return p;
+          // acquire() takes this viewer's reference at once, so Cancel and
+          // close can drop it while the server is still starting. Another
+          // viewer of the same trace keeps the server.
+          this.traceDir = traceDir;
+          try {
+            return await Promise.race([manager.acquire(traceDir, binary, report, onLog), aborted]);
+          } catch (e) {
+            if (!stale()) this.release();
+            throw e;
+          }
         },
       );
+      if (stale()) return;
       if (this.disposed) {
         this.release();
         return;
       }
-      const ext = await vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`));
+      if (this.cancelled) throw new Error("cancelled");
+      const ext = await Promise.race([
+        vscode.env.asExternalUri(vscode.Uri.parse(`http://localhost:${port}`)),
+        aborted,
+      ]);
       const apiBase = `${ext.scheme}://${ext.authority}`;
-      const html = await fetchServerHtml(port);
+      const html = await Promise.race([fetchServerHtml(port), aborted]);
+      if (stale()) return;
       if (this.disposed) {
         this.release();
         return;
       }
+      if (this.cancelled) throw new Error("cancelled");
       this.panel.webview.html = bakeHtml(html, apiBase, file ?? "");
+      this.loadingDir = undefined;
       this.refreshIdle();
     } catch (err) {
-      if (this.disposed) return;
+      if (stale() || this.disposed) return;
       // User cancelled the startup — show a calm idle screen, not an error.
       if (this.cancelled) {
+        this.release();
         log.info(`Cancelled starting server for ${file ?? traceDir}`);
         this.panel.webview.html = loadScreenHtml(
           "Server startup cancelled. Open the trace again to retry.",
@@ -452,7 +486,10 @@ class Viewer {
       log.error(`Failed to open ${file ?? traceDir}: ${msg}`);
       this.panel.webview.html = loadScreenHtml(msg, file, true, this.serverPath());
     } finally {
-      this.loadingDir = undefined;
+      if (!stale()) {
+        this.loadingDir = undefined;
+        this.abortLoad = undefined;
+      }
     }
   }
 
@@ -488,7 +525,7 @@ class Viewer {
     } else if (m.type === "cancelLoad") {
       if (this.loadingDir) {
         this.cancelled = true;
-        manager.stop(this.loadingDir); // kills the process -> pending acquire rejects
+        this.abortLoad?.();
       }
     } else if (m.type === "updateServer") {
       await updateServer(this.context);
@@ -502,7 +539,8 @@ class Viewer {
   // Idle means the tab is hidden or VS Code is unfocused. The server is shared
   // by every viewer of the trace, so it stops only when all of them are idle.
   refreshIdle(): void {
-    if (!this.traceDir) return;
+    // A trace still loading is not idle; its load calls this when done.
+    if (!this.traceDir || this.loadingDir) return;
     this.idle.setActive(this.panel.visible && windowFocused());
   }
 
