@@ -18,9 +18,16 @@ const IDLE_MS = IDLE_MIN * 60_000;
 const config = () => vscode.workspace.getConfiguration("dftracer.viewer");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function serverPids(traceDir: string): string[] {
+  const out = child_process.execFileSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
+  return out
+    .split("\n")
+    .filter((l) => l.includes(` ${traceDir} -p `))
+    .map((l) => l.trim().split(/\s+/)[0]);
+}
+
 function serverRunning(traceDir: string): boolean {
-  const out = child_process.execFileSync("ps", ["-eo", "args="], { encoding: "utf8" });
-  return out.split("\n").some((l) => l.includes(` ${traceDir} -p `));
+  return serverPids(traceDir).length > 0;
 }
 
 // Runs the page's own script against its buttons and returns what a click on
@@ -153,5 +160,121 @@ async function waitFor(cond: () => boolean, timeoutMs: number): Promise<boolean>
     setWindowFocusForTests(() => true);
     await sleep(IDLE_MS * 2);
     assert.ok(serverRunning(traceDir), "server stopped after focus returned");
+  });
+});
+
+// A server that is still starting is shared by every viewer of the trace, so
+// Cancel or close in one viewer must leave it running for the others.
+(process.platform === "win32" ? suite.skip : suite)("Cancel and close during startup", function () {
+  this.timeout(60000);
+
+  const keys = ["serverPath", "serverAutoShutdown"];
+  const saved = new Map<string, unknown>();
+  let traceDir: string;
+
+  suiteSetup(async () => {
+    for (const k of keys) saved.set(k, config().inspect(k)?.globalValue);
+    await config().update("serverPath", STUB, vscode.ConfigurationTarget.Global);
+    await config().update("serverAutoShutdown", "0", vscode.ConfigurationTarget.Global);
+    process.env.DFT_STUB_BUSY_MS = "6000";
+  });
+
+  suiteTeardown(async () => {
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    for (const k of keys) {
+      await config().update(k, saved.get(k), vscode.ConfigurationTarget.Global);
+    }
+    delete process.env.DFT_STUB_BUSY_MS;
+  });
+
+  setup(async () => {
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "dft-cancel-viewer-"));
+  });
+
+  teardown(async () => {
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    fs.rmSync(traceDir, { recursive: true, force: true });
+  });
+
+  async function openViewer() {
+    await vscode.commands.executeCommand("dftracer.viewer.viewTrace", vscode.Uri.file(traceDir));
+    const viewer = activeViewerForTests();
+    assert.ok(viewer, "no viewer opened");
+    return viewer;
+  }
+
+  test("Cancel in one viewer keeps the server for the other", async () => {
+    const first = await openViewer();
+    assert.ok(await waitFor(() => serverRunning(traceDir), 20000), "server did not start");
+    const pids = serverPids(traceDir);
+    const second = await openViewer();
+    await first.send({ type: "cancelLoad" });
+    assert.ok(
+      await waitFor(() => first.html().includes("startup cancelled"), 2000),
+      "the cancelled viewer should stop waiting at once",
+    );
+    assert.ok(
+      await waitFor(() => second.html().includes(">stub<"), 20000),
+      "the other viewer should still load the trace",
+    );
+    assert.deepStrictEqual(
+      serverPids(traceDir),
+      pids,
+      "the shared server should be the same process",
+    );
+  });
+
+  test("Cancel in the only viewer stops the server", async () => {
+    const only = await openViewer();
+    assert.ok(await waitFor(() => serverRunning(traceDir), 20000), "server did not start");
+    await only.send({ type: "cancelLoad" });
+    assert.ok(await waitFor(() => !serverRunning(traceDir), 3000), "server kept running");
+  });
+
+  test("closing the only viewer during startup stops the server", async () => {
+    await openViewer();
+    assert.ok(await waitFor(() => serverRunning(traceDir), 20000), "server did not start");
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    assert.ok(
+      await waitFor(() => !serverRunning(traceDir), 3000),
+      "server kept starting after its only viewer closed",
+    );
+  });
+
+  test("Retry during startup loads the trace in the same tab", async () => {
+    const viewer = await openViewer();
+    assert.ok(await waitFor(() => serverRunning(traceDir), 20000), "server did not start");
+    const old = serverPids(traceDir);
+    await viewer.send({ type: "retry" });
+    assert.ok(
+      await waitFor(() => viewer.html().includes(">stub<"), 20000),
+      "the tab should load the trace after a retry",
+    );
+    // Retry releases the only reference, so the old server stops and a new
+    // one serves the page.
+    const now = serverPids(traceDir);
+    assert.strictEqual(now.length, 1, `expected one server, found ${now.length}`);
+    assert.ok(!old.includes(now[0]), "Retry did not start a new server");
+  });
+
+  test("an unfocused window does not stop a trace that is still loading", async () => {
+    const before = config().inspect("serverIdleTimeoutMin")?.globalValue;
+    await config().update("serverIdleTimeoutMin", IDLE_MIN, vscode.ConfigurationTarget.Global);
+    try {
+      setWindowFocusForTests(() => false);
+      const viewer = await openViewer();
+      assert.ok(await waitFor(() => serverRunning(traceDir), 20000), "server did not start");
+      setWindowFocusForTests(() => false);
+      await sleep(IDLE_MS * 2);
+      assert.ok(serverRunning(traceDir), "the idle timer stopped a trace that was loading");
+      assert.ok(
+        await waitFor(() => viewer.html().includes(">stub<"), 20000),
+        "the trace should load",
+      );
+    } finally {
+      setWindowFocusForTests();
+      await config().update("serverIdleTimeoutMin", before, vscode.ConfigurationTarget.Global);
+    }
   });
 });

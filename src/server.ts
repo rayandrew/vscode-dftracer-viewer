@@ -299,6 +299,10 @@ export class ServerManager {
   ): void {
     const inst = this.servers.get(traceDir);
     if (!inst) return;
+    // A server started after disposeAll() is not this viewer's to release.
+    const holds =
+      (onProgress && inst.onProgress.has(onProgress)) || (onLog && inst.onLog.has(onLog));
+    if ((onProgress || onLog) && !holds) return;
     if (onProgress) inst.onProgress.delete(onProgress);
     if (onLog) inst.onLog.delete(onLog);
     inst.refs -= 1;
@@ -308,18 +312,6 @@ export class ServerManager {
       removeIndexTemp(inst);
       this.servers.delete(traceDir);
     }
-  }
-
-  // Force-stop the server for a trace regardless of ref count. Used to cancel a
-  // still-starting server; killing the process makes the pending waitReady()
-  // reject, so the awaiting acquire() call unwinds.
-  stop(traceDir: string): void {
-    const inst = this.servers.get(traceDir);
-    if (!inst) return;
-    inst.stopped = true;
-    inst.proc?.kill();
-    removeIndexTemp(inst);
-    this.servers.delete(traceDir);
   }
 
   disposeAll(): void {

@@ -75,6 +75,23 @@ const config = () => vscode.workspace.getConfiguration("dftracer.viewer");
     assert.ok(!again.some((s) => s.startsWith("Downloading")), "cached call re-downloaded");
   });
 
+  test("a call during a download does not download again", async () => {
+    await selectRelease(PINNED_TAG);
+    const second: string[] = [];
+    let secondCall: Promise<string> | undefined;
+    const first = await resolveServerBinary(context, (m) => {
+      if (m.startsWith("Downloading") && !secondCall)
+        secondCall = resolveServerBinary(context, (n) => second.push(n));
+    });
+    assert.ok(secondCall, "the first call did not download");
+    assert.strictEqual(await secondCall, first);
+    // The second call either waits on the first or, if its own release lookup
+    // ends after the install, finds the cache. Both are right.
+    assert.ok(!second.some((s) => s.startsWith("Downloading")), "the second call downloaded");
+    const left = fs.readdirSync(storage).filter((n) => n.startsWith(".staging-"));
+    assert.deepStrictEqual(left, [], "a staging folder was left behind");
+  });
+
   test("a rolling pre-release replaces the previous cache", async () => {
     await selectRelease(PINNED_TAG);
     const pinned = await resolveServerBinary(context, () => {});
