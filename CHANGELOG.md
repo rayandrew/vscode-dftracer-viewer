@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [0.0.8](https://github.com/rayandrew/vscode-dftracer-viewer/compare/v0.0.7...v0.0.8) (2026-12-17)
+
+### Bug Fixes
+
+- let Cancel and close drop only this viewer's hold on a starting server ([#2](https://github.com/rayandrew/vscode-dftracer-viewer/issues/2)) ([467a21b](https://github.com/rayandrew/vscode-dftracer-viewer/commit/467a21b42a25866cea26c39e1abcca205cf8f821))
+- pass the trace folder as a positional to newer servers ([#1](https://github.com/rayandrew/vscode-dftracer-viewer/issues/1)) ([28068fb](https://github.com/rayandrew/vscode-dftracer-viewer/commit/28068fbbc2ce957fdae4cdbf1a6f3250ef1f314e))
+
 ## [0.0.7](https://github.com/rayandrew/vscode-dftracer-viewer/compare/v0.0.6...v0.0.7) (2026-10-13)
 
 ### Features
