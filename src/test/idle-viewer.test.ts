@@ -20,7 +20,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function serverRunning(traceDir: string): boolean {
   const out = child_process.execFileSync("ps", ["-eo", "args="], { encoding: "utf8" });
-  return out.split("\n").some((l) => l.includes(` -d ${traceDir} `));
+  return out.split("\n").some((l) => l.includes(` ${traceDir} -p `));
 }
 
 // Runs the page's own script against its buttons and returns what a click on

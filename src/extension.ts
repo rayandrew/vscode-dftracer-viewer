@@ -320,6 +320,7 @@ async function resolveTarget(uri: vscode.Uri): Promise<{ traceDir: string; file?
 
 class Viewer {
   private traceDir?: string;
+  private serverCallbacks?: [(message: string) => void, (line: string) => void];
   private lastDir?: string;
   private lastFile?: string;
   private disposed = false;
@@ -415,6 +416,7 @@ class Viewer {
           const binary = await resolveServerBinary(this.context, report);
           if (this.disposed) throw new Error("cancelled");
           report("Starting dftracer_server…");
+          this.serverCallbacks = [report, onLog];
           const p = await manager.acquire(traceDir, binary, report, onLog);
           this.traceDir = traceDir; // we now hold this server's reference
           return p;
@@ -513,7 +515,7 @@ class Viewer {
   private release(): void {
     this.idle.dispose();
     if (this.traceDir) {
-      manager.release(this.traceDir);
+      manager.release(this.traceDir, ...(this.serverCallbacks ?? []));
       this.traceDir = undefined;
     }
   }

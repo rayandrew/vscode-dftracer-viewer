@@ -7,6 +7,14 @@
 import * as http from "http";
 
 const args = process.argv.slice(2);
+if (args.includes("--help")) {
+  process.stdout.write("Usage: dftracer_server [options] PATH...\n");
+  process.exit(0);
+}
+if (args.includes("-d")) {
+  process.stderr.write("ERROR Unknown option: -d\n");
+  process.exit(1);
+}
 const port = Number(args[args.indexOf("-p") + 1]);
 const busyMs = Number(process.env.DFT_STUB_BUSY_MS ?? 11000);
 

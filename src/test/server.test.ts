@@ -4,7 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import * as http from "http";
 import { gzipSync } from "zlib";
-import { ServerManager, fetchServerHtml } from "../server";
+import { ServerManager, fetchServerHtml, traceDirArgs } from "../server";
 
 // Point at a dftracer_server to run these; skipped otherwise (e.g. CI without a
 // binary). Locally: DFTRACER_SERVER_PATH=/path/to/dftracer_server npm test.
@@ -95,5 +95,21 @@ suite("ServerManager", function () {
     } finally {
       mgr.disposeAll();
     }
+  });
+});
+
+suite("traceDirArgs", () => {
+  test("passes -d to a server whose help lists --directory", () => {
+    const help = "  -d, --directory       Directory containing trace files [required]";
+    assert.deepStrictEqual(traceDirArgs(help, "/t"), ["-d", "/t"]);
+  });
+
+  test("passes the folder as a positional to a newer server", () => {
+    const help = "Usage: dftracer_server [options] PATH...\n  PATH  Folder of trace files to serve";
+    assert.deepStrictEqual(traceDirArgs(help, "/t"), ["/t"]);
+  });
+
+  test("passes the folder as a positional when --help gave nothing", () => {
+    assert.deepStrictEqual(traceDirArgs("", "/t"), ["/t"]);
   });
 });
